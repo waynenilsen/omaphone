@@ -376,6 +376,8 @@ impl Ui {
                     .build(),
             );
         }
+        drop(book);
+        self.refresh_car();
     }
 
     pub fn refresh_recents(self: &Rc<Self>) {
@@ -439,6 +441,7 @@ impl Ui {
         }
         *self.recent_numbers.borrow_mut() = numbers;
         self.update_missed_badge();
+        self.refresh_car();
     }
 
     pub fn refresh_contacts(self: &Rc<Self>) {

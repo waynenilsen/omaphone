@@ -20,6 +20,7 @@ use omatel_api::{CallInfo, Messages1Proxy, Phone1Proxy};
 use omatel_contacts::{number, vcard, AddressBook, ImportReport};
 use omatel_store::{BlockList, CallLog};
 
+use crate::car::{self, CarWindow};
 use crate::script::{self, Step};
 use crate::util;
 use crate::Cli;
@@ -57,6 +58,32 @@ window.touch-input viewswitcherbar button.toggle:not(:checked):active {
   background-color: transparent;
   box-shadow: none;
 }
+/* Landscape car window: high contrast, large type, 64px+ touch targets. */
+window.car-window { font-size: 18px; }
+window.car-window .car-caller-name { font-size: 32px; font-weight: 700; }
+window.car-window .car-caller-number { font-size: 20px; opacity: 0.85; }
+window.car-window .car-call-status { font-size: 24px; font-feature-settings: \"tnum\"; }
+window.car-window .car-action {
+  min-height: 64px; min-width: 140px; padding: 10px 16px;
+  font-size: 20px; font-weight: 600;
+}
+window.car-window .car-action-huge {
+  min-height: 72px; min-width: 180px; font-size: 22px; font-weight: 700;
+}
+window.car-window .car-favorite-tile {
+  min-height: 140px; padding: 16px 8px; border-radius: 16px;
+}
+window.car-window .car-recent-row {
+  min-height: 64px; padding: 8px 12px; border-radius: 12px;
+}
+window.car-window .dial-display { font-size: 28px; }
+window.car-window .dialpad-key { min-height: 64px; min-width: 72px; }
+window.car-window .digit { font-size: 26px; }
+window.car-window .call-button,
+window.car-window .hangup-button { min-width: 88px; min-height: 88px; padding: 0; }
+window.car-window .car-side-call { min-width: 120px; min-height: 88px; }
+window.car-window .car-tabs { min-height: 48px; }
+window.car-window .incall-toggle { min-width: 64px; min-height: 64px; }
 ";
 
 pub fn run() -> glib::ExitCode {
@@ -65,6 +92,7 @@ pub fn run() -> glib::ExitCode {
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
     let ui: Rc<RefCell<Option<Rc<Ui>>>> = Rc::new(RefCell::new(None));
+    car::install_actions(&app, ui.clone());
     app.connect_command_line(move |app, cmdline| {
         let mut args: Vec<OsString> = cmdline.arguments();
         if args.get(1).is_some_and(|a| a == "--") {
@@ -188,10 +216,18 @@ pub struct Ui {
     /// Keeps the Omarchy theme followed.
     pub _theme: RefCell<Option<gio::FileMonitor>>,
     pub reload_pending: RefCell<Option<glib::SourceId>>,
+    /// Landscape car window, created on first `--car` / open-car-window.
+    pub car: RefCell<Option<CarWindow>>,
+    /// The portrait phone window is currently registered with the app.
+    pub phone_open: Cell<bool>,
+    /// The car window is currently registered with the app.
+    pub car_open: Cell<bool>,
+    /// Test scripts screenshot the car window after a `car` / `car-tab` step.
+    pub script_prefers_car: Cell<bool>,
 }
 
 impl Ui {
-    fn build(app: &adw::Application) -> Rc<Ui> {
+    pub(crate) fn build(app: &adw::Application) -> Rc<Ui> {
         let theme = omatel_theme::install(EXTRA_CSS);
         let settings = omatel_api::settings::Settings::load();
         let region = settings.region(number::default_region);
@@ -204,12 +240,15 @@ impl Ui {
             .ok();
         let book = AddressBook::open(omatel_contacts::default_root(), &region);
 
+        // Not attached to the application until present_phone(): a --car
+        // launch must not leave a hidden phone window keeping the process
+        // alive after the car window closes.
         let window = adw::ApplicationWindow::builder()
-            .application(app)
             .title("Phone")
             .default_width(480)
             .default_height(1000)
             .build();
+        window.set_hide_on_close(true);
         let views = adw::ViewStack::new();
         let nav = adw::NavigationView::new();
         let top = gtk::Stack::builder()
@@ -314,6 +353,10 @@ impl Ui {
             monitors: RefCell::new(HashMap::new()),
             _theme: RefCell::new(theme),
             reload_pending: RefCell::new(None),
+            car: RefCell::new(None),
+            phone_open: Cell::new(false),
+            car_open: Cell::new(false),
+            script_prefers_car: Cell::new(false),
         });
         ui.assemble();
         ui.watch_contacts();
@@ -379,6 +422,13 @@ impl Ui {
         self.views.set_visible_child_name("keypad");
         self.tab_changed();
         self.refresh_all();
+        let ui = self.clone();
+        self.window.connect_close_request(move |w| {
+            ui.phone_open.set(false);
+            w.set_visible(false);
+            ui.app.remove_window(w);
+            glib::Propagation::Stop
+        });
     }
 
     /// Tracks whether the last input was touch and puts `touch-input` on
@@ -465,6 +515,10 @@ impl Ui {
         self.available.set(on);
         self.banner.set_revealed(!on);
         self.call_button.set_sensitive(on);
+        if let Some(car) = self.car.borrow().as_ref() {
+            car.banner.set_revealed(!on);
+            car.call_button.set_sensitive(on);
+        }
     }
 
     // ---- command lines -------------------------------------------------
@@ -515,7 +569,14 @@ impl Ui {
                 ui.show_current();
             });
         }
-        self.window.present();
+        let want = car::launch_windows(&cli);
+        if want.car {
+            self.script_prefers_car.set(true);
+            self.open_car_window();
+        }
+        if want.phone {
+            self.present_phone();
+        }
         if let Some(text) = cli.script {
             if let Ok(steps) = script::parse(&text) {
                 glib::spawn_future_local(self.clone().run_script(steps));
@@ -676,7 +737,7 @@ impl Ui {
         self.calls.borrow_mut().insert(id.clone(), info);
         *self.shown.borrow_mut() = Some(id);
         self.show_current();
-        self.window.present();
+        self.raise_for_call();
     }
 
     pub fn on_call_state(self: &Rc<Self>, info: CallInfo) {
@@ -745,9 +806,27 @@ impl Ui {
                 self.top.set_visible_child_name("call");
             }
         }
+        self.sync_car_call();
     }
 
-    fn shown_call(&self) -> Option<CallInfo> {
+    /// Raise whichever windows the user already has open. A car-only
+    /// instance stays on the car display; a closed phone window is not
+    /// resurrected.
+    fn raise_for_call(self: &Rc<Self>) {
+        if self.phone_open.get() {
+            self.window.present();
+        }
+        if self.car_open.get() {
+            if let Some(car) = self.car.borrow().as_ref() {
+                car.window.present();
+            }
+        }
+        if !self.phone_open.get() && !self.car_open.get() {
+            self.present_phone();
+        }
+    }
+
+    pub(crate) fn shown_call(&self) -> Option<CallInfo> {
         let id = self.shown.borrow().clone()?;
         self.calls.borrow().get(&id).cloned()
     }
@@ -760,6 +839,7 @@ impl Ui {
                     .set_text(&util::call_status("active", Some(talked_secs(&c))));
             }
         }
+        self.tick_car();
     }
 
     // ---- dialling --------------------------------------------------------
@@ -901,10 +981,11 @@ impl Ui {
         });
     }
 
-    pub fn show_emergency(&self) {
+    pub fn show_emergency(self: &Rc<Self>) {
         tracing::info!("emergency number dialled: warning shown, nothing placed");
         self.top.set_visible_child_name("emergency");
-        self.window.present();
+        self.sync_car_call();
+        self.raise_for_call();
     }
 
     // ---- the call page -------------------------------------------------------
@@ -915,36 +996,14 @@ impl Ui {
             if ui.updating.get() {
                 return;
             }
-            let on = b.is_active();
-            b.set_icon_name(if on {
-                "microphone-disabled-symbolic"
-            } else {
-                "microphone-sensitivity-high-symbolic"
-            });
-            if let Some(p) = ui.agent_call() {
-                glib::spawn_future_local(async move {
-                    if let Err(e) = p.set_mute(on).await {
-                        tracing::warn!(error = %e, "mute failed");
-                    }
-                });
-            }
+            ui.user_set_mute(b.is_active());
         });
         let ui = self.clone();
         self.call.speaker.connect_toggled(move |b| {
             if ui.updating.get() {
                 return;
             }
-            let route = if b.is_active() { "speaker" } else { "earpiece" };
-            if let Some(p) = ui.agent_call() {
-                let ui2 = ui.clone();
-                glib::spawn_future_local(async move {
-                    if let Err(e) = p.set_route(route).await {
-                        tracing::warn!(error = %e, "route failed");
-                    }
-                    let routing = p.audio_routing().await.unwrap_or(false);
-                    ui2.call.route_note.set_visible(!routing);
-                });
-            }
+            ui.user_set_speaker(b.is_active());
         });
         let ui = self.clone();
         self.call.keypad.connect_toggled(move |b| {
@@ -969,27 +1028,58 @@ impl Ui {
         } else {
             "microphone-sensitivity-high-symbolic"
         });
+        self.show_car_muted(on);
         self.updating.set(false);
     }
 
     fn show_speaker(&self, on: bool) {
         self.updating.set(true);
         self.call.speaker.set_active(on);
+        self.show_car_speaker(on);
         self.updating.set(false);
     }
 
+    pub(crate) fn user_set_mute(self: &Rc<Self>, on: bool) {
+        self.show_muted(on);
+        if let Some(p) = self.agent_call() {
+            glib::spawn_future_local(async move {
+                if let Err(e) = p.set_mute(on).await {
+                    tracing::warn!(error = %e, "mute failed");
+                }
+            });
+        }
+    }
+
+    pub(crate) fn user_set_speaker(self: &Rc<Self>, on: bool) {
+        self.show_speaker(on);
+        let route = if on { "speaker" } else { "earpiece" };
+        if let Some(p) = self.agent_call() {
+            let ui2 = self.clone();
+            glib::spawn_future_local(async move {
+                if let Err(e) = p.set_route(route).await {
+                    tracing::warn!(error = %e, "route failed");
+                }
+                let routing = p.audio_routing().await.unwrap_or(false);
+                ui2.call.route_note.set_visible(!routing);
+            });
+        }
+    }
+
     /// The proxy for a request about the shown call, unless it's a fake.
-    fn agent_call(&self) -> Option<Phone1Proxy<'static>> {
+    pub(crate) fn agent_call(&self) -> Option<Phone1Proxy<'static>> {
         if self.fake.get() {
             return None;
         }
         self.phone.borrow().clone()
     }
 
-    fn send_dtmf(self: &Rc<Self>, d: char) {
+    pub(crate) fn send_dtmf(self: &Rc<Self>, d: char) {
         let mut text = self.call.dtmf_digits.text().to_string();
         text.push(d);
         self.call.dtmf_digits.set_text(&text);
+        if let Some(car) = self.car.borrow().as_ref() {
+            car.dtmf_digits.set_text(&text);
+        }
         let (Some(c), Some(p)) = (self.shown_call(), self.agent_call()) else {
             return;
         };
@@ -1000,7 +1090,7 @@ impl Ui {
         });
     }
 
-    fn hang_up(self: &Rc<Self>) {
+    pub(crate) fn hang_up(self: &Rc<Self>) {
         let Some(c) = self.shown_call() else {
             self.show_current();
             return;
@@ -1117,7 +1207,7 @@ impl Ui {
         self.incoming.replies.set_reveal_child(false);
     }
 
-    fn answer(self: &Rc<Self>) {
+    pub(crate) fn answer(self: &Rc<Self>) {
         let Some(c) = self.shown_call() else {
             return;
         };
@@ -1141,7 +1231,7 @@ impl Ui {
     }
 
     /// Decline the shown call, with a text message to the caller.
-    fn decline(self: &Rc<Self>, reply: Option<String>) {
+    pub(crate) fn decline(self: &Rc<Self>, reply: Option<String>) {
         let Some(c) = self.shown_call() else {
             return;
         };
@@ -1373,14 +1463,40 @@ impl Ui {
             match step {
                 Step::Wait(d) => glib::timeout_future(d).await,
                 Step::Tab(t) => {
+                    self.script_prefers_car.set(false);
+                    self.present_phone();
                     self.top.set_visible_child_name("main");
                     self.nav.pop_to_tag("root");
                     self.views.set_visible_child_name(&t);
                 }
+                Step::Car => {
+                    self.script_prefers_car.set(true);
+                    self.open_car_window();
+                }
+                Step::CarTab(t) => {
+                    self.script_prefers_car.set(true);
+                    self.open_car_window();
+                    if let Some(car) = self.car.borrow().as_ref() {
+                        car.top.set_visible_child_name("main");
+                        car.views.set_visible_child_name(&t);
+                    }
+                }
+                Step::CloseCar => self.close_car_window(),
                 Step::Type(digits) => {
-                    self.views.set_visible_child_name("keypad");
-                    for d in digits.chars() {
-                        self.press_key(d);
+                    if self.script_prefers_car.get() {
+                        self.open_car_window();
+                        if let Some(car) = self.car.borrow().as_ref() {
+                            car.top.set_visible_child_name("main");
+                            car.views.set_visible_child_name("dialpad");
+                        }
+                        for d in digits.chars() {
+                            self.car_press_key(d);
+                        }
+                    } else {
+                        self.views.set_visible_child_name("keypad");
+                        for d in digits.chars() {
+                            self.press_key(d);
+                        }
                     }
                 }
                 Step::OpenContact(n) => {
@@ -1434,7 +1550,7 @@ impl Ui {
                 }
                 Step::Emergency => self.show_emergency(),
                 Step::Shot(p) => {
-                    if let Err(e) = self.shot_after_paint(p).await {
+                    if let Err(e) = self.shot_after_paint(p, self.script_shot_window()).await {
                         tracing::warn!(error = %e, "shot failed");
                     }
                 }
@@ -1446,31 +1562,51 @@ impl Ui {
         }
     }
 
+    fn script_shot_window(&self) -> adw::ApplicationWindow {
+        if self.script_prefers_car.get() {
+            if let Some(car) = self.car.borrow().as_ref() {
+                return car.window.clone();
+            }
+        }
+        self.window.clone()
+    }
+
     /// Wait until the window has painted a frame (at most 500 ms), so its
     /// render nodes are fresh for a snapshot (as omacam does it).
-    async fn shot_after_paint(self: &Rc<Self>, path: PathBuf) -> anyhow::Result<()> {
-        let Some(clock) = self.window.frame_clock() else {
-            return self.render_png(&path);
+    async fn shot_after_paint(
+        self: &Rc<Self>,
+        path: PathBuf,
+        window: adw::ApplicationWindow,
+    ) -> anyhow::Result<()> {
+        let Some(clock) = window.frame_clock() else {
+            return self.render_png_of(&window, &path);
         };
-        self.window.queue_draw();
+        window.queue_draw();
         let (tx, rx) = async_channel::bounded::<anyhow::Result<()>>(2);
         let done = Rc::new(Cell::new(false));
-        let (ui, p, t, d) = (Rc::downgrade(self), path.clone(), tx.clone(), done.clone());
+        let (ui, p, t, d, w) = (
+            Rc::downgrade(self),
+            path.clone(),
+            tx.clone(),
+            done.clone(),
+            window.clone(),
+        );
         let id = clock.connect_after_paint(move |_| {
             if d.replace(true) {
                 return;
             }
             if let Some(u) = ui.upgrade() {
-                let _ = t.try_send(u.render_png(&p));
+                let _ = t.try_send(u.render_png_of(&w, &p));
             }
         });
         let ui = Rc::downgrade(self);
+        let w = window.clone();
         glib::timeout_add_local_once(Duration::from_millis(500), move || {
             if done.replace(true) {
                 return;
             }
             if let Some(u) = ui.upgrade() {
-                let _ = tx.try_send(u.render_png(&path));
+                let _ = tx.try_send(u.render_png_of(&w, &path));
             }
         });
         let result = rx
@@ -1481,8 +1617,8 @@ impl Ui {
         result
     }
 
-    fn render_png(&self, path: &Path) -> anyhow::Result<()> {
-        let content: gtk::Widget = self.window.clone().upcast();
+    fn render_png_of(&self, window: &adw::ApplicationWindow, path: &Path) -> anyhow::Result<()> {
+        let content: gtk::Widget = window.clone().upcast();
         let (w, h) = (content.width() as f32, content.height() as f32);
         if w <= 0.0 || h <= 0.0 || !content.is_mapped() {
             anyhow::bail!("window not drawn");
@@ -1492,11 +1628,11 @@ impl Ui {
         let node = snapshot
             .to_node()
             .ok_or_else(|| anyhow::anyhow!("nothing drawn"))?;
-        let renderer = match self.window.renderer() {
+        let renderer = match window.renderer() {
             Some(r) => r,
             None => {
                 let r = gtk::gsk::CairoRenderer::new();
-                r.realize_for_display(&WidgetExt::display(&self.window))?;
+                r.realize_for_display(&WidgetExt::display(window))?;
                 r.upcast()
             }
         };
@@ -1509,7 +1645,7 @@ impl Ui {
 }
 
 /// Seconds talked so far.
-fn talked_secs(c: &CallInfo) -> i64 {
+pub(crate) fn talked_secs(c: &CallInfo) -> i64 {
     if c.answered_ms <= 0 {
         return 0;
     }

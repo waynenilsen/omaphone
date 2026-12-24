@@ -4,11 +4,13 @@
 //! `--script "wait 1; tab keypad; type 2025; shot /tmp/k.png; quit"`.
 //!
 //! Steps: `wait SECONDS`, `tab favorites|recents|contacts|keypad`,
-//! `type DIGITS` (into the dialpad), `open-contact N` (the Nth contact,
-//! from 1), `edit-contact`, `new-contact`, `back`, `details N` (the Nth
-//! recent call), `fake-incoming NUMBER` and `fake-call NUMBER STATE`
-//! (a call shown without the agent: dialing, active or ended),
-//! `emergency` (the emergency page), `shot PATH` and `quit`.
+//! `type DIGITS` (into the dialpad, or the car dialpad after `car`),
+//! `open-contact N` (the Nth contact, from 1), `edit-contact`,
+//! `new-contact`, `back`, `details N` (the Nth recent call),
+//! `fake-incoming NUMBER` and `fake-call NUMBER STATE` (a call shown
+//! without the agent: dialing, active or ended), `emergency` (the
+//! emergency page), `car` (open the car window), `car-tab
+//! favorites|recents|dialpad`, `close-car`, `shot PATH` and `quit`.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -26,11 +28,15 @@ pub enum Step {
     FakeIncoming(String),
     FakeCall(String, String),
     Emergency,
+    Car,
+    CarTab(String),
+    CloseCar,
     Shot(PathBuf),
     Quit,
 }
 
 pub const TABS: &[&str] = &["favorites", "recents", "contacts", "keypad"];
+pub const CAR_TABS: &[&str] = crate::car::CAR_TABS;
 
 pub fn parse(text: &str) -> Result<Vec<Step>, String> {
     let mut steps = Vec::new();
@@ -81,6 +87,16 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
                 }
             }
             "emergency" => Step::Emergency,
+            "car" => Step::Car,
+            "close-car" => Step::CloseCar,
+            "car-tab" if arg == "keypad" => Step::CarTab("dialpad".into()),
+            "car-tab" if CAR_TABS.contains(&arg) => Step::CarTab(arg.into()),
+            "car-tab" => {
+                return Err(format!(
+                    "car-tab: one of {}, got {arg:?}",
+                    CAR_TABS.join(", ")
+                ))
+            }
             "shot" if !arg.is_empty() => Step::Shot(PathBuf::from(arg)),
             "shot" => return Err("shot: needs a path".into()),
             "quit" => Step::Quit,
@@ -99,17 +115,25 @@ mod tests {
         let s = parse(
             "wait 0.5; tab keypad; type 2025; open-contact 2\nedit-contact; new-contact; back;
              details 1; fake-incoming +12025550100; fake-call +12025550101 active; emergency;
-             shot /tmp/x.png; quit",
+             car; car-tab recents; close-car; shot /tmp/x.png; quit",
         )
         .unwrap();
-        assert_eq!(s.len(), 13);
+        assert_eq!(s.len(), 16);
         assert_eq!(s[0], Step::Wait(Duration::from_millis(500)));
         assert_eq!(s[1], Step::Tab("keypad".into()));
         assert_eq!(s[2], Step::Type("2025".into()));
         assert_eq!(s[3], Step::OpenContact(2));
         assert_eq!(s[9], Step::FakeCall("+12025550101".into(), "active".into()));
-        assert_eq!(s[11], Step::Shot("/tmp/x.png".into()));
-        assert_eq!(s[12], Step::Quit);
+        assert_eq!(s[11], Step::Car);
+        assert_eq!(s[12], Step::CarTab("recents".into()));
+        assert_eq!(s[13], Step::CloseCar);
+        assert_eq!(s[14], Step::Shot("/tmp/x.png".into()));
+        assert_eq!(s[15], Step::Quit);
+        assert_eq!(
+            parse("car-tab keypad").unwrap(),
+            vec![Step::CarTab("dialpad".into())]
+        );
+        assert!(parse("car-tab contacts").is_err());
     }
 
     #[test]

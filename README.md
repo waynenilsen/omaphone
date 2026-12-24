@@ -32,6 +32,10 @@ omatel's shared crates, pinned to an omatel release tag.
 - The in-call screen: a call timer, mute, speaker, a keypad for touch
   tones, and hang up. The answer screen offers Answer, Decline and Reply
   with a message.
+- A second landscape **car window** (`omaphone --car`) for Android Auto /
+  linux-auto displays, in the same process as the phone window, with
+  large favorites, recents, a dialpad, and an incoming/active call
+  overlay. Closing one window does not close the other.
 - `tel:` and `callto:` links open the dialpad with the number filled in. A
   **Contacts** launcher entry opens the Contacts tab.
 
@@ -61,10 +65,18 @@ Open **Phone** from the app launcher, or:
 omaphone                    # the dialpad
 omaphone tel:+12025550100   # the dialpad with a number filled in (never dials by itself)
 omaphone --contacts         # also --recents, --favorites, --keypad
+omaphone --car              # landscape car window (800x480 / 1280x720); same process
 omaphone --add NUMBER       # a new contact with this number
 omaphone --import FILE.vcf
 omaphone FILE.vcf           # asks first, as when you open a .vcf from Files or a browser
 ```
+
+`--car` on an already-running Phone opens (or focuses) the car window
+instead of starting a second process. linux-auto can also call the
+GApplication actions `app.open-car-window` and `app.close-car-window`
+(`gapplication action org.omamobile.Phone open-car-window`). The car
+window's title is `Phone (Car)` and it has the CSS class `car-window`,
+so Hyprland can send only that window to the car display.
 
 Phone is registered for `text/vcard`, so opening a downloaded `.vcf`
 offers to import it.

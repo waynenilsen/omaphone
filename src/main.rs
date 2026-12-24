@@ -4,6 +4,7 @@
 //! answer screens. Calls go through omatel-agent's org.omamobile.Phone1.
 
 mod app;
+mod car;
 mod pages;
 mod script;
 mod util;
@@ -31,6 +32,10 @@ pub struct Cli {
     /// Open on the dialpad.
     #[arg(long)]
     pub keypad: bool,
+    /// Open or focus the landscape car window (Android Auto / linux-auto).
+    /// The same process keeps the phone window if it is already open.
+    #[arg(long)]
+    pub car: bool,
     /// Show the answer page for this call (the agent's call ID).
     #[arg(long, value_name = "ID")]
     pub incoming: Option<String>,
@@ -91,4 +96,52 @@ fn main() -> gtk::glib::ExitCode {
         }
     }
     app::run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::car::{launch_windows, phone_cli_flags, WindowSet};
+
+    #[test]
+    fn car_flag_parses() {
+        let c = Cli::try_parse_from(["omaphone", "--car"]).unwrap();
+        assert!(c.car);
+        assert!(!c.contacts);
+        let c = Cli::try_parse_from(["omaphone"]).unwrap();
+        assert!(!c.car);
+    }
+
+    #[test]
+    fn car_with_script_parses() {
+        let c = Cli::try_parse_from(["omaphone", "--car", "--script", "quit"]).unwrap();
+        assert!(c.car);
+        assert_eq!(c.script.as_deref(), Some("quit"));
+    }
+
+    #[test]
+    fn car_cli_matches_window_set() {
+        let c = Cli::try_parse_from(["omaphone", "--car"]).unwrap();
+        assert!(!phone_cli_flags(&c));
+        assert_eq!(
+            launch_windows(&c),
+            WindowSet {
+                phone: false,
+                car: true
+            }
+        );
+    }
+
+    #[test]
+    fn keypad_with_car_opens_both() {
+        let c = Cli::try_parse_from(["omaphone", "--car", "--keypad"]).unwrap();
+        assert!(phone_cli_flags(&c));
+        assert_eq!(
+            launch_windows(&c),
+            WindowSet {
+                phone: true,
+                car: true
+            }
+        );
+    }
 }

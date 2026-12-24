@@ -5,6 +5,7 @@
 # written inside the container; no agent runs there, so the call pages
 # are driven by the script's fake-incoming and fake-call steps.
 # Writes target/ui-shots/omaphone/*.png. SIZE=WxH changes the size.
+# Car window at 800x480 and 1280x720: scripts/ui-shots-car.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 IMAGE=${UI_IMAGE:-omacam-uitest:2}
